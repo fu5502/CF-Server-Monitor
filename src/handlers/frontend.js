@@ -377,7 +377,38 @@ async function fetchWithCache(rawUrl, contentType, workerCacheUrl, workerCacheTt
   return stripBrowserCacheHeaders(response);
 }
 
-async function serveThemeAsset(request, themeUrl) {
+// 本地主题资源（打包在 public/theme-* 内，构建时拷入 dist）。
+// 优先从 Workers Static Assets 读取，避免每次请求都实时回源 GitHub ——
+// GitHub 偶发不可达时原实现会直接返回 502，导致 Telegram Mini App 打不开。
+async function loadLocalThemeHtml(env) {
+  if (!env?.ASSETS) return null;
+  try {
+    const res = await env.ASSETS.fetch(new Request('http://static/theme-index.html'));
+    if (!res.ok) return null;
+    const html = await res.text();
+    return html ? normalizeThemeAssetUrls(html) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function serveLocalThemeAsset(env, assetPath) {
+  if (!env?.ASSETS) return null;
+  try {
+    const res = await env.ASSETS.fetch(new Request(`http://static/theme-assets/${assetPath}`));
+    if (!res.ok) return null;
+    const headers = new Headers();
+    headers.set('Content-Type', getContentType(assetPath));
+    headers.set('X-CFSM-Theme-Asset', '1');
+    headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+    headers.set('X-Content-Type-Options', 'nosniff');
+    return new Response(res.body, { status: 200, headers });
+  } catch (e) {
+    return null;
+  }
+}
+
+async function serveThemeAsset(request, themeUrl, env) {
   const parsedTheme = parseThemeUrl(themeUrl);
   const url = new URL(request.url);
   const assetPath = normalizeAssetPath(url.pathname);
@@ -391,6 +422,10 @@ async function serveThemeAsset(request, themeUrl) {
       }
     });
   }
+
+  // 本地优先：命中即返回，完全不依赖 GitHub
+  const localResponse = await serveLocalThemeAsset(env, assetPath);
+  if (localResponse) return localResponse;
 
   const contentType = getContentType(assetPath);
   const response = await fetchWithCache(
@@ -503,6 +538,11 @@ export async function serveFrontend(request, env, settings = null) {
   }
 
   if (request.method === 'GET' && path.startsWith('/assets/')) {
+    // 本地资源优先，即使未配置 theme_url / 预览鉴权失败也能正常加载
+    const localAssetPath = normalizeAssetPath(path);
+    const localAsset = localAssetPath ? await serveLocalThemeAsset(env, localAssetPath) : null;
+    if (localAsset) return localAsset;
+
     const resolvedTheme = resolveThemeUrlForAsset(request, settings);
     if (!resolvedTheme.themeUrl) {
       return new Response('Not Found', {
@@ -513,7 +553,7 @@ export async function serveFrontend(request, env, settings = null) {
     if (resolvedTheme.preview && !await checkPreviewAuth(request, env, settings)) {
       return buildPreviewUnauthorizedResponse(request, true);
     }
-    return serveThemeAsset(request, resolvedTheme.themeUrl);
+    return serveThemeAsset(request, resolvedTheme.themeUrl, env);
   }
 
   const previewThemeUrl = getPreviewThemeUrlFromQuery(url);
@@ -525,7 +565,8 @@ export async function serveFrontend(request, env, settings = null) {
   }
 
   if (!shouldUseBuiltinFrontend(path) && effectiveThemeUrl) {
-    const themeHtml = await loadThemeIndex(effectiveThemeUrl);
+    // 本地主题 HTML 优先；GitHub 仅作为兜底（本地文件随每次构建打包，永不回源）
+    const themeHtml = await loadLocalThemeHtml(env) || await loadThemeIndex(effectiveThemeUrl);
     if (themeHtml) {
       return buildHtmlResponse(themeHtml, settings, request, env, previewThemeUrl);
     }

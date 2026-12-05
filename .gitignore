@@ -1,3 +1,5 @@
+dist/
+node_modules/
 # 测试目录
 test/mock-data.sql
 public/cf_probe.log
