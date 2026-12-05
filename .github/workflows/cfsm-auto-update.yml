@@ -49,8 +49,26 @@ jobs:
           updated=false
           conflict=false
           case "$code" in
-            200|201) echo "✅ 上游有新提交，已同步"; updated=true ;;
-            204)     echo "✅ 已是最新，无更新" ;;
+            200|201)
+              # 关键：GitHub 在「无新提交」时也返回 200，靠 merge_type 区分：
+              #   merge_type = "none"          → 已是最新，无更新
+              #   merge_type = "merge"/"fast-forward" → 上游有新提交，已同步
+              merge_type=$(python3 -c "
+          import json
+          try:
+              print(json.load(open('merge.json')).get('merge_type') or '')
+          except Exception:
+              print('')
+          ")
+              echo "merge_type = ${merge_type:-<empty>}"
+              if [ "$merge_type" = "none" ] || [ -z "$merge_type" ]; then
+                echo "✅ 已是最新，无更新 → 跳过拉取与部署"
+              else
+                echo "✅ 上游有新提交，已同步（$merge_type）"
+                updated=true
+              fi
+              ;;
+            204)     echo "✅ 已是最新，无更新（HTTP 204）" ;;
             409)     echo "⚠️ 上游同步冲突，需人工处理"; cat merge.json; conflict=true ;;
             *)       echo "❌ merge-upstream 异常 HTTP $code"; cat merge.json; exit 1 ;;
           esac
